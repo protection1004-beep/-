@@ -40,7 +40,7 @@ python3 hooks/guard.py skip 임시파일.py                      # 중간 산출
 | 변수 | 기본값 | 설명 |
 |---|---|---|
 | `REVIEW_PROVIDERS` | `gemini,claude` | 검토자 시도 순서 (`openai`, `gemini`, `claude`) |
-| `REVIEW_GEMINI_MODELS` | `gemini-2.5-pro,gemini-2.5-flash` | Gemini 모델 시도 순서 |
+| `REVIEW_GEMINI_MODELS` | `gemini-flash-latest,gemini-flash-lite-latest` | Gemini 모델 시도 순서. 무료 등급에서는 Pro 모델을 쓸 수 없음. 유료 결제 시 `gemini-pro-latest`를 앞에 추가 |
 | `REVIEW_OPENAI_MODELS` | `gpt-5.5,gpt-5.4` | OpenAI 모델 시도 순서 |
 | `REVIEW_CLAUDE_MODEL` | (CLI 기본값) | Claude 검토자 모델 |
 | `REVIEW_HOME` | `/home/user` | 결과물을 찾고 보고서를 저장할 폴더 |

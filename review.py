@@ -289,7 +289,7 @@ def review_with_openai(system, user):
 
 
 def review_with_gemini(system, user):
-    models = os.environ.get("REVIEW_GEMINI_MODELS", "gemini-2.5-pro,gemini-2.5-flash").split(",")
+    models = os.environ.get("REVIEW_GEMINI_MODELS", "gemini-flash-latest,gemini-flash-lite-latest").split(",")
     last = None
     for m in models:
         try:
