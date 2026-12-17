@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-2중 확인 시스템 - GPT 교차검증기
+2중 확인 시스템 - 교차검증기
 
-Claude가 만든 결과물(문서, 엑셀, 프레젠테이션, 코드)을 OpenAI 모델이
+Claude가 만든 결과물(문서, 엑셀, 프레젠테이션, 코드)을 다른 검토자가
 독립적으로 검토하고, 결과를 보고서로 남긴다.
+검토자는 REVIEW_PROVIDERS 순서대로 시도한다 (기본: gemini,claude / 선택: openai).
 
 사용법:
   python3 review.py <파일> [<파일> ...] --context "원래 요청 내용"
@@ -27,10 +28,7 @@ from pathlib import Path
 HOME = Path(os.environ.get("REVIEW_HOME", "/home/user"))
 REVIEW_DIR = HOME / ".reviews"
 LOG_FILE = REVIEW_DIR / "log.json"
-MODEL = os.environ.get("REVIEW_MODEL", "gpt-5.5")
-FALLBACK_MODELS = ["gpt-5.4", "gpt-4.1"]
 MAX_CHARS = int(os.environ.get("REVIEW_MAX_CHARS", "250000"))
-API_URL = "https://api.openai.com/v1/chat/completions"
 
 CODE_EXT = {".py", ".js", ".ts", ".tsx", ".jsx", ".java", ".go", ".rs", ".c", ".cpp",
             ".h", ".cs", ".rb", ".php", ".swift", ".kt", ".sql", ".sh", ".r", ".scala"}
@@ -206,51 +204,161 @@ SYSTEM_PROMPT = """당신은 엄격하고 독립적인 2차 검토자입니다. 
 verdict 규칙: critical이나 major가 하나라도 있으면 FAIL, minor만 있으면 PASS_WITH_NOTES, 없으면 PASS."""
 
 
-def build_user_prompt(name, kind, content, context, auto_findings):
+def build_user_prompt(items, context):
+    """items: [{"name", "kind", "content", "auto"}] - 여러 결과물을 한 번에 검토"""
+    kinds = list(dict.fromkeys(it["kind"] for it in items))
     parts = [f"## 원래 요청 / 작업 맥락\n{context or '(제공되지 않음: 결과물 자체의 정확성과 일관성 위주로 검토)'}",
-             f"## 결과물 유형\n{kind}",
-             f"## 이 유형의 검토 체크리스트\n{CHECKLISTS[kind]}"]
-    if auto_findings:
-        parts.append("## 자동 검사에서 이미 발견된 문제 (반드시 findings에 포함)\n- " + "\n- ".join(auto_findings))
-    truncated = len(content) > MAX_CHARS
-    if truncated:
-        content = content[:MAX_CHARS]
-    parts.append(f"## 검토할 결과물: {name}\n```\n{content}\n```")
-    if truncated:
-        parts.append(f"(주의: 길이 제한으로 앞 {MAX_CHARS}자만 제공됨. 뒷부분은 검토되지 않았다고 summary에 명시할 것)")
+             "## 검토 체크리스트\n" + "\n".join(f"[{k}]\n{CHECKLISTS[k]}" for k in kinds)]
+    if len(items) > 1:
+        parts.append("## 결과물 간 교차 확인 (중요)\n이 결과물들은 한 작업의 산출물입니다. 파일 사이에 숫자·용어·결론이 "
+                     "서로 맞는지 반드시 대조하고, 불일치는 양쪽 위치를 모두 적어 보고하세요. "
+                     "각 finding의 location에는 파일 이름을 앞에 붙이세요.")
+    auto = [f"{it['name']}: {a}" for it in items for a in it["auto"]]
+    if auto:
+        parts.append("## 자동 검사에서 이미 발견된 문제 (반드시 findings에 포함)\n- " + "\n- ".join(auto))
+    budget = MAX_CHARS // len(items)
+    for it in items:
+        content, cut = it["content"], len(it["content"]) > budget
+        if cut:
+            content = content[:budget]
+        parts.append(f"## 검토할 결과물: {it['name']} (유형: {it['kind']})\n```\n{content}\n```")
+        if cut:
+            parts.append(f"(주의: {it['name']}은 길이 제한으로 앞 {budget}자만 제공됨. "
+                         "뒷부분은 검토되지 않았다고 summary에 명시할 것)")
     return "\n\n".join(parts)
 
 
 # ---------------------------------------------------------------- API
-def call_openai(system, user):
-    last_err = None
-    for model in [MODEL] + [m for m in FALLBACK_MODELS if m != MODEL]:
-        body = {
-            "model": model,
+class SkipProvider(Exception):
+    """이 검토자는 지금 쓸 수 없음(크레딧 없음, 사용량 제한 등) → 다음 검토자로"""
+
+
+def parse_json_reply(text: str) -> dict:
+    t = text.strip()
+    if t.startswith("```"):
+        t = t.split("\n", 1)[1] if "\n" in t else t
+        t = t.rsplit("```", 1)[0]
+    try:
+        return json.loads(t)
+    except json.JSONDecodeError:
+        i, j = t.find("{"), t.rfind("}")
+        if i >= 0 and j > i:
+            return json.loads(t[i:j + 1])
+        raise
+
+
+def _chat_completions(url, model, system, user, json_mode=True):
+    body = {"model": model,
             "messages": [{"role": "system", "content": system},
-                         {"role": "user", "content": user}],
-            "response_format": {"type": "json_object"},
-        }
-        req = urllib.request.Request(
-            API_URL, data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json",
-                     # 실제 키는 프록시가 주입함
-                     "Authorization": "Bearer " + os.environ.get("OPENAI_API_KEY", "proxy-injected")})
+                         {"role": "user", "content": user}]}
+    if json_mode:
+        body["response_format"] = {"type": "json_object"}
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode(),
+        # 실제 키는 프록시가 주입한다 (환경 변수가 있으면 그것을 사용)
+        headers={"Content-Type": "application/json",
+                 "Authorization": "Bearer " + os.environ.get("REVIEW_API_KEY_OVERRIDE", "proxy-injected")})
+    with urllib.request.urlopen(req, timeout=600) as r:
+        data = json.loads(r.read())
+    return parse_json_reply(data["choices"][0]["message"]["content"])
+
+
+def _http_err_text(e):
+    try:
+        return e.read().decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def review_with_openai(system, user):
+    models = os.environ.get("REVIEW_OPENAI_MODELS", "gpt-5.5,gpt-5.4").split(",")
+    last = None
+    for m in models:
         try:
-            with urllib.request.urlopen(req, timeout=600) as r:
-                data = json.loads(r.read())
-            return model, json.loads(data["choices"][0]["message"]["content"])
+            return f"{m} (OpenAI)", _chat_completions(
+                "https://api.openai.com/v1/chat/completions", m, system, user)
         except urllib.error.HTTPError as e:
-            body_txt = e.read().decode("utf-8", "replace")
-            if "insufficient_quota" in body_txt or "credit_balance_exhausted" in body_txt:
-                raise RuntimeError("OpenAI 계정 크레딧이 없습니다. "
-                                   "https://platform.openai.com/settings/organization/billing 에서 충전하세요. "
-                                   "(검토가 실행되지 않았음)")
-            last_err = f"{model}: HTTP {e.code} {body_txt[:300]}"
+            body = _http_err_text(e)
+            if "insufficient_quota" in body or "credit_balance_exhausted" in body:
+                raise SkipProvider("OpenAI 크레딧 없음")
+            last = f"{m}: HTTP {e.code}"
         except Exception as e:  # noqa: BLE001
-            last_err = f"{model}: {e}"
-        print(f"[review] {last_err} → 다음 모델 시도", file=sys.stderr)
-    raise RuntimeError(f"모든 검토 모델 호출 실패: {last_err}")
+            last = f"{m}: {e}"
+        print(f"[review] {last}", file=sys.stderr)
+    raise SkipProvider(f"OpenAI 실패 ({last})")
+
+
+def review_with_gemini(system, user):
+    models = os.environ.get("REVIEW_GEMINI_MODELS", "gemini-2.5-pro,gemini-2.5-flash").split(",")
+    last = None
+    for m in models:
+        try:
+            return f"{m} (Google)", _chat_completions(
+                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                m, system, user)
+        except urllib.error.HTTPError as e:
+            body = _http_err_text(e)
+            msg = body
+            try:
+                msg = json.loads(body)
+                msg = (msg[0] if isinstance(msg, list) else msg)["error"]["message"]
+            except Exception:  # noqa: BLE001
+                msg = body[:150]
+            last = f"{m}: HTTP {e.code} {msg}" + (" (무료 사용량 제한)" if e.code == 429 else "")
+        except Exception as e:  # noqa: BLE001
+            last = f"{m}: {e}"
+        print(f"[review] {last}", file=sys.stderr)
+    raise SkipProvider(f"Gemini 실패 ({last})")
+
+
+def review_with_claude(system, user):
+    """작업 맥락을 전혀 모르는 별도 Claude를 빈 설정으로 실행한다
+    (사용자 규칙·훅을 불러오지 않아 검토가 다시 검토를 부르는 일이 없다)."""
+    import shutil
+    import subprocess
+    if not shutil.which("claude"):
+        raise SkipProvider("claude CLI 없음")
+    cfg = Path(os.environ.get("REVIEW_CLAUDE_CONFIG_DIR",
+                              Path.home() / ".cache" / "review-system" / "claude-reviewer"))
+    cfg.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, CLAUDE_CONFIG_DIR=str(cfg))
+    cmd = ["claude", "-p", "--output-format", "json", "--no-session-persistence",
+           "--system-prompt", system,
+           "--disallowedTools", "Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "Agent"]
+    if os.environ.get("REVIEW_CLAUDE_MODEL"):
+        cmd += ["--model", os.environ["REVIEW_CLAUDE_MODEL"]]
+    try:
+        r = subprocess.run(cmd, input=user, capture_output=True, text=True, timeout=900,
+                           cwd=str(cfg), env=env)
+        out = json.loads(r.stdout)
+        if out.get("is_error"):
+            raise RuntimeError(out.get("result"))
+        return "Claude (별도 검토자, 같은 회사 모델)", parse_json_reply(out["result"])
+    except Exception as e:  # noqa: BLE001
+        raise SkipProvider(f"Claude 검토자 실패 ({e})")
+
+
+PROVIDERS = {"openai": review_with_openai, "gemini": review_with_gemini, "claude": review_with_claude}
+
+
+def call_reviewer(system, user):
+    """REVIEW_PROVIDERS 순서대로 시도하고, 처음 성공한 검토자의 결과를 쓴다."""
+    order = [p.strip() for p in os.environ.get("REVIEW_PROVIDERS", "gemini,claude").split(",") if p.strip()]
+    reasons = []
+    for name in order:
+        fn = PROVIDERS.get(name)
+        if not fn:
+            reasons.append(f"{name}: 알 수 없는 검토자")
+            continue
+        try:
+            label, result = fn(system, user)
+            if reasons:
+                result["_fallback_note"] = "앞선 검토자 실패: " + " / ".join(reasons)
+            return label, result
+        except SkipProvider as e:
+            reasons.append(f"{name}: {e}")
+            print(f"[review] {name} 건너뜀 → {e}", file=sys.stderr)
+    raise RuntimeError("모든 검토자 실패 (검토가 실행되지 않았음): " + " / ".join(reasons))
 
 
 # ---------------------------------------------------------------- 보고서/기록
@@ -287,13 +395,16 @@ def normalize_verdict(result):
     return "PASS_WITH_NOTES" if sev else "PASS"
 
 
-def render_report(name, model, result, round_no):
+def render_report(name, model, result, round_no, files=""):
     lines = [f"# 2차 검토 보고서: {name}",
-             f"- 검토 모델: {model} (OpenAI, 독립 검토)",
+             f"- 검토 대상: {files or name}",
+             f"- 검토자: {model}",
              f"- 검토 회차: {round_no}",
              f"- 시각: {dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
              f"- 판정: **{VERDICT_TXT.get(result['verdict'], result['verdict'])}**", "",
              f"## 요약\n{result.get('summary', '')}", ""]
+    if result.get("_fallback_note"):
+        lines[6:6] = [f"- 참고: {result['_fallback_note']}"]
     findings = sorted(result.get("findings", []),
                       key=lambda f: ["critical", "major", "minor"].index(f.get("severity", "minor"))
                       if f.get("severity") in ("critical", "major", "minor") else 3)
@@ -310,70 +421,84 @@ def render_report(name, model, result, round_no):
 
 
 # ---------------------------------------------------------------- 메인
-def review_one(path_arg, context, name_override):
-    if path_arg == "-":
-        content, kind, auto = sys.stdin.read(), "document", []
-        name, path = name_override or "stdin", None
-    else:
-        path = Path(path_arg).resolve()
+def load_items(file_args, name_override):
+    items = []
+    for f in file_args:
+        if f == "-":
+            items.append({"name": name_override or "stdin", "kind": "document", "path": None,
+                          "content": sys.stdin.read(), "auto": []})
+            continue
+        path = Path(f).resolve()
         if not path.exists():
             raise FileNotFoundError(path)
         kind, content, auto = extract(path)
-        name = name_override or path.name
-    if not content.strip():
-        raise ValueError(f"{name}: 추출된 내용이 없습니다 (이미지만 있는 PDF 등)")
+        items.append({"name": path.name, "kind": kind, "path": path, "content": content, "auto": auto})
+    for it in items:
+        if not it["content"].strip():
+            raise ValueError(f"{it['name']}: 추출된 내용이 없습니다 (이미지만 있는 PDF 등)")
+    return items
 
+
+def review_set(items, context):
     log = load_log()
-    key = str(path) if path else f"stdin:{name}"
-    round_no = len(log.get(key, {}).get("history", [])) + 1
+    keys = [str(it["path"]) if it["path"] else f"stdin:{it['name']}" for it in items]
+    round_no = max(len(log.get(k, {}).get("history", [])) for k in keys) + 1
+    title = items[0]["name"] if len(items) == 1 else f"{items[0]['name']} 외 {len(items) - 1}개"
 
-    model, result = call_openai(SYSTEM_PROMPT, build_user_prompt(name, kind, content, context, auto))
+    model, result = call_reviewer(SYSTEM_PROMPT, build_user_prompt(items, context))
     result.setdefault("findings", [])
     result["verdict"] = normalize_verdict(result)  # 모델 판정을 규칙에 맞게 보정
 
     REVIEW_DIR.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    report_path = REVIEW_DIR / f"{stamp}_{Path(name).stem}_r{round_no}.md"
-    report_path.write_text(render_report(name, model, result, round_no), encoding="utf-8")
+    report_path = REVIEW_DIR / f"{stamp}_{Path(items[0]['name']).stem}_r{round_no}.md"
+    names = ", ".join(it["name"] for it in items)
+    report_path.write_text(render_report(title, model, result, round_no, names), encoding="utf-8")
 
-    entry = log.setdefault(key, {"history": []})
-    entry["history"].append({"time": stamp, "verdict": result["verdict"], "model": model,
-                             "report": str(report_path),
-                             "counts": {s: sum(1 for f in result["findings"] if f.get("severity") == s)
-                                        for s in ("critical", "major", "minor")}})
-    if path:
-        entry["sha256"] = sha256(path)
-    entry["last_verdict"] = result["verdict"]
+    counts = {s: sum(1 for f in result["findings"] if f.get("severity") == s)
+              for s in ("critical", "major", "minor")}
+    for it, key in zip(items, keys):
+        entry = log.setdefault(key, {"history": []})
+        entry["history"].append({"time": stamp, "verdict": result["verdict"], "model": model,
+                                 "report": str(report_path), "counts": counts})
+        if it["path"]:
+            entry["sha256"] = sha256(it["path"])
+        entry["last_verdict"] = result["verdict"]
     save_log(log)
-    return name, result, report_path
+    return result, report_path
 
 
 def main():
-    ap = argparse.ArgumentParser(description="GPT 교차검증 2차 검토")
+    ap = argparse.ArgumentParser(description="교차검증 2차 검토 (Gemini → Claude)")
     ap.add_argument("files", nargs="+", help="검토할 파일 경로 (stdin은 -)")
     ap.add_argument("--context", "-c", default="", help="원래 요청/작업 맥락 (강력 권장)")
     ap.add_argument("--name", help="stdin 입력일 때 결과물 이름")
     ap.add_argument("--json", action="store_true", help="결과를 JSON으로 출력")
     ap.add_argument("--dry-run", action="store_true", help="API 호출 없이 검토자에게 보낼 내용만 출력")
+    ap.add_argument("--separately", action="store_true", help="파일을 묶지 않고 하나씩 따로 검토")
     args = ap.parse_args()
 
+    try:
+        items = load_items(args.files, args.name)
+    except Exception as e:  # noqa: BLE001
+        print(f"[review] 파일 읽기 오류: {e}", file=sys.stderr)
+        sys.exit(1)
+
     if args.dry_run:
-        for f in args.files:
-            p = Path(f).resolve()
-            kind, content, auto = extract(p)
-            print(build_user_prompt(p.name, kind, content, args.context, auto))
-            print("=" * 60)
+        print(build_user_prompt(items, args.context))
         return
 
+    # 기본은 모든 파일을 한 번에 묶어 교차 확인. --separately면 파일별로 따로 검토
+    groups = [[it] for it in items] if args.separately else [items]
     worst, outputs = 0, []
-    for f in args.files:
+    for group in groups:
         try:
-            name, result, report = review_one(f, args.context, args.name)
+            result, report = review_set(group, args.context)
         except Exception as e:  # noqa: BLE001
-            print(f"[review] 오류 - {f}: {e}", file=sys.stderr)
-            worst = max(worst, 1) if worst != 2 else 2
+            print(f"[review] 오류: {e}", file=sys.stderr)
+            worst = 2 if worst == 2 else 1
             continue
-        outputs.append({"file": name, "report": str(report), **result})
+        outputs.append({"files": [it["name"] for it in group], "report": str(report), **result})
         if result["verdict"] == "FAIL":
             worst = 2
         if not args.json:

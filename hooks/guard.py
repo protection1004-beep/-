@@ -93,7 +93,7 @@ def check():
     if not pending:
         return
     reason = (
-        "[2중 확인 시스템] 아래 결과물이 GPT 교차검증을 받지 않았거나, 검토 후 내용이 바뀌었습니다:\n"
+        "[2중 확인 시스템] 아래 결과물이 교차검증을 받지 않았거나, 검토 후 내용이 바뀌었습니다:\n"
         + "\n".join(f"  - {p}" for p in pending[:20])
         + "\n\n사용자에게 전달하기 전에 다음을 실행하세요:\n"
         f'  python3 {SYSTEM_DIR}/review.py <파일들> --context "<사용자의 원래 요청 요약>"\n'
